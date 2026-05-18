@@ -286,6 +286,54 @@ body {
 /* 任务进度 */
 .task-icon, .notfound-icon { font-size: 3rem; margin-bottom: 1rem; }
 
+.notfound-actions {
+    display: flex;
+    gap: 0.75rem;
+    justify-content: center;
+    margin-top: 1.5rem;
+}
+
+.action-btn {
+    padding: 0.55rem 1.2rem;
+    font-size: 0.85rem;
+    font-family: inherit;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.action-btn:hover {
+    border-color: var(--primary);
+    color: var(--primary);
+}
+
+.action-btn.primary {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+}
+
+.action-btn.primary:hover {
+    opacity: 0.85;
+}
+
+.vendor-cache-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.72rem;
+    color: var(--text-muted, #888);
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.15rem 0.6rem;
+    margin-left: 0.5rem;
+    vertical-align: middle;
+}
+
 .task-progress {
     margin-top: 1.5rem;
     max-width: 320px;
@@ -332,6 +380,30 @@ body {
     border: 1px solid var(--border);
     border-radius: var(--radius);
     margin-bottom: 2rem;
+}
+
+.vendor-refresh {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    color: var(--text-muted, #888);
+    cursor: pointer;
+    border-radius: 50%;
+    transition: all 0.2s;
+    flex-shrink: 0;
+}
+
+.vendor-refresh:hover {
+    color: var(--primary);
+    background: rgba(139, 92, 246, 0.1);
+}
+
+.vendor-refresh:active svg {
+    transform: rotate(-180deg);
+    transition: transform 0.3s;
 }
 
 .vendor-primary-icon {

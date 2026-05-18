@@ -85,9 +85,11 @@ def search_icon():
     if not vendor:
         return jsonify({"error": "缺少 vendor 参数"}), 400
 
+    force = request.args.get("force", "").strip() == "1"
+
     # 查库存
     meta = get_icon_meta(vendor)
-    if meta and meta.get("icons"):
+    if meta and meta.get("icons") and not force:
         logger.info(f"命中缓存: {vendor}")
         # 构建返回数据（不含 image_bytes）
         result = {

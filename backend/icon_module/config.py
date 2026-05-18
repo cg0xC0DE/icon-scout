@@ -34,6 +34,9 @@ SCRAPER_TIMEOUT = 15  # 秒
 SCRAPER_MAX_RETRIES = 3
 SCRAPER_THREAD_POOL_SIZE = 4
 
+# GitHub API Token（认证后限速 5000 次/小时，未认证仅 60 次）
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
+
 # ============================================================
 # 图标搜索策略
 # ============================================================

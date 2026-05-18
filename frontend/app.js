@@ -38,6 +38,15 @@ function quickSearch(vendor) {
     executeSearch(vendor);
 }
 
+function forceResearch() {
+    const vendor = document.getElementById("vendor-name").textContent.trim()
+        || document.getElementById("top-search-input").value.trim();
+    if (!vendor) return;
+    showPage("search-page");
+    document.getElementById("search-input").value = vendor;
+    executeSearch(vendor, true);
+}
+
 // Enter 键搜索
 document.addEventListener("DOMContentLoaded", () => {
     document.getElementById("search-input").addEventListener("keydown", e => {
@@ -50,14 +59,15 @@ document.addEventListener("DOMContentLoaded", () => {
 // ============================================================
 // 执行搜索
 // ============================================================
-async function executeSearch(vendor) {
+async function executeSearch(vendor, force) {
     try {
-        const resp = await fetch(`${API_BASE}/api/icon/search?vendor=${encodeURIComponent(vendor)}`);
+        let url = `${API_BASE}/api/icon/search?vendor=${encodeURIComponent(vendor)}`;
+        if (force) url += "&force=1";
+        const resp = await fetch(url);
         const data = await resp.json();
 
         if (data.status === "found") {
-            // 缓存命中，直接展示结果
-            showResultPage(data, vendor);
+            showResultPage(data, vendor, true);
         } else if (data.status === "task_created") {
             // 异步任务，在首页创建任务卡片
             createTaskCard(data.task_id, vendor);
@@ -320,7 +330,7 @@ function switchTab(tabId, btn) {
 // ============================================================
 // 展示结果页
 // ============================================================
-function showResultPage(data, vendorName) {
+function showResultPage(data, vendorName, fromCache) {
     showPage("result-page");
 
     document.getElementById("top-search-input").value = vendorName;
@@ -343,8 +353,16 @@ function showResultPage(data, vendorName) {
 
     const colorCount = (data.color_review && data.color_review.final_palette && data.color_review.final_palette.length)
         || (data.brand_colors || []).length || (data.colors || []).length;
-    document.getElementById("vendor-meta").textContent =
-        `${data.icons.length} 个图标 · ${colorCount} 种配色`;
+    let metaText = `${data.icons.length} 个图标 · ${colorCount} 种配色`;
+    const metaEl = document.getElementById("vendor-meta");
+    metaEl.textContent = metaText;
+    if (fromCache && data.updated_at) {
+        const badge = document.createElement("span");
+        badge.className = "vendor-cache-badge";
+        badge.textContent = "缓存";
+        badge.title = `上次更新: ${data.updated_at}`;
+        metaEl.appendChild(badge);
+    }
 
     // Tab badges
     document.getElementById("tab-icons-count").textContent = data.icons.length;

@@ -20,6 +20,7 @@ from icon_module.config import (
     SCRAPER_MAX_RETRIES,
     SCRAPER_THREAD_POOL_SIZE,
     KNOWN_BRANDS,
+    GITHUB_TOKEN,
 )
 from icon_module.icon_filter import filter_and_sort, pick_best_for_color_analysis
 
@@ -38,9 +39,21 @@ def _get(url: str, **kwargs) -> requests.Response | None:
             resp = _session.get(url, timeout=SCRAPER_TIMEOUT, allow_redirects=True, **kwargs)
             if resp.status_code == 200:
                 return resp
+            if resp.status_code in (403, 429):
+                logger.debug(f"限速/禁止 {resp.status_code}: {url}")
+                break  # 不重试限速响应
         except Exception as e:
             logger.debug(f"请求失败 (attempt {attempt+1}): {url} - {e}")
     return None
+
+
+def _get_github(url: str) -> requests.Response | None:
+    """带 GitHub Token 认证的 GET 请求（5000 次/小时）"""
+    headers = {}
+    if GITHUB_TOKEN:
+        headers["Authorization"] = f"token {GITHUB_TOKEN}"
+        headers["Accept"] = "application/vnd.github.v3+json"
+    return _get(url, headers=headers)
 
 
 def _abs_url(base: str, href: str) -> str:
@@ -157,6 +170,52 @@ def _resolve_domain(vendor_name: str) -> str | None:
 
 
 # ============================================================
+# URL 输入解析
+# ============================================================
+def _parse_url_input(raw_input: str) -> tuple[str | None, str | None]:
+    """检测输入是否为 URL，返回 (domain, inferred_brand_name) 或 (None, None)"""
+    stripped = raw_input.strip()
+    if not (stripped.startswith("http://") or stripped.startswith("https://")):
+        return None, None
+    try:
+        parsed = urllib.parse.urlparse(stripped)
+        domain = parsed.netloc
+        if not domain:
+            return None, None
+        brand = _infer_brand_from_url(parsed)
+        return domain, brand
+    except Exception:
+        return None, None
+
+
+def _infer_brand_from_url(parsed: urllib.parse.ParseResult) -> str:
+    """从 URL 推断品牌名
+    e.g. hermes-agent.nousresearch.com → 'hermes agent'
+         github.com/NousResearch/hermes-agent → 'hermes agent'
+         notion.so → 'notion'
+    """
+    host = parsed.netloc.lower()
+    parts = host.split(".")
+    # 去掉 www
+    if parts[0] == "www":
+        parts = parts[1:]
+    # 子域名产品站：sub.parent.tld — 取子域名部分
+    # 但排除常见非品牌子域名
+    skip_subs = {"api", "docs", "blog", "app", "cdn", "static", "www", "mail", "m"}
+    if len(parts) >= 3:
+        sub = parts[0]
+        if sub not in skip_subs:
+            return sub.replace("-", " ").replace("_", " ")
+    # 主域名
+    main = parts[0] if parts else host
+    # 如果 URL 有路径，可能是 github.com/org/repo 格式
+    path_parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if "github.com" in host and len(path_parts) >= 2:
+        return path_parts[1].replace("-", " ").replace("_", " ")
+    return main.replace("-", " ").replace("_", " ")
+
+
+# ============================================================
 # 策略 1: 官网 meta/link 标签
 # ============================================================
 def _strategy_official_meta(domain: str) -> list[dict]:
@@ -208,6 +267,26 @@ def _strategy_official_meta(domain: str) -> list[dict]:
                 "sizes": "any",
                 "rel": meta.get("name", ""),
             })
+
+    # 页面内 <img> 标签：navbar/header 中的 logo 图片（Docusaurus 等框架）
+    seen_urls = {r["url"] for r in results}
+    logo_kw = re.compile(r"logo|brand|icon|mark", re.I)
+    for img in soup.find_all("img", src=True):
+        src = img.get("src", "")
+        alt = img.get("alt", "")
+        cls = " ".join(img.get("class", []))
+        parent_cls = " ".join(img.parent.get("class", [])) if img.parent else ""
+        context = f"{src} {alt} {cls} {parent_cls}"
+        if logo_kw.search(context):
+            abs_src = _abs_url(base_url, src)
+            if abs_src not in seen_urls:
+                seen_urls.add(abs_src)
+                results.append({
+                    "url": abs_src,
+                    "source": "page_img_logo",
+                    "sizes": "any",
+                    "rel": f"img:{alt or cls}",
+                })
 
     return results
 
@@ -311,50 +390,51 @@ def _strategy_duckduckgo(domain: str) -> list[dict]:
 
 
 # ============================================================
-# 策略 7: GitHub 组织头像
+# 策略 7: GitHub 组织/用户头像
 # ============================================================
 def _strategy_github_avatar(vendor_name: str) -> list[dict]:
-    """尝试从 GitHub 获取组织/用户头像"""
+    """尝试从 GitHub 获取组织/用户头像。
+    使用 github.com/{name}.png（重定向到头像，无 API 限速），
+    以及 Search API（单独限速）作为备选。"""
     results = []
     key = vendor_name.lower().strip()
 
-    # 尝试常见 GitHub 用户名
+    # 方法 1：直接探测 github.com/{name}.png（无需 API，通过 302 重定向获取头像）
     candidates = [key, key.replace(" ", ""), key.replace(" ", "-")]
     for name in candidates:
-        url = f"https://api.github.com/orgs/{name}"
+        url = f"https://github.com/{name}.png?size=420"
         resp = _get(url)
-        if resp:
-            try:
-                data = resp.json()
-                avatar = data.get("avatar_url", "")
-                if avatar:
-                    results.append({
-                        "url": avatar,
-                        "source": "github_org_avatar",
-                        "sizes": "any",
-                        "rel": "avatar",
-                    })
-                    return results
-            except Exception:
-                pass
+        if resp and len(resp.content) > 500:
+            content_type = resp.headers.get("Content-Type", "")
+            if "image" in content_type:
+                results.append({
+                    "url": url,
+                    "source": "github_org_avatar",
+                    "sizes": "420x420",
+                    "rel": "avatar",
+                })
+                return results
 
-        # 尝试用户
-        url = f"https://api.github.com/users/{name}"
-        resp = _get(url)
+    # 方法 2：Search API 备选（找到相关仓库的 owner 头像）
+    try:
+        search_url = f"https://api.github.com/search/repositories?q={urllib.parse.quote(vendor_name)}&sort=stars&per_page=3"
+        resp = _get_github(search_url)
         if resp:
-            try:
-                data = resp.json()
-                avatar = data.get("avatar_url", "")
+            data = resp.json()
+            for repo in data.get("items", []):
+                avatar = repo.get("owner", {}).get("avatar_url", "")
                 if avatar:
+                    # 请求大尺寸头像
+                    avatar_sized = avatar.split("?")[0] + "?s=420&v=4"
                     results.append({
-                        "url": avatar,
-                        "source": "github_user_avatar",
-                        "sizes": "any",
+                        "url": avatar_sized,
+                        "source": "github_org_avatar",
+                        "sizes": "420x420",
                         "rel": "avatar",
                     })
-                    return results
-            except Exception:
-                pass
+                    break
+    except Exception:
+        pass
 
     return results
 
@@ -394,28 +474,147 @@ def _strategy_app_store(vendor_name: str) -> list[dict]:
 # 策略 9: 全网搜索图标
 # ============================================================
 def _strategy_web_search(vendor_name: str) -> list[dict]:
-    """通过 DuckDuckGo HTML 搜索图标"""
+    """通过 DuckDuckGo HTML 搜索图标，多关键词组合提高命中率"""
     results = []
-    query = f"{vendor_name} logo"
-    search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+    seen = set()
+    queries = [
+        f"{vendor_name} logo png svg",
+        f"{vendor_name} official logo",
+        f"site:github.com {vendor_name} logo",
+    ]
+    for query in queries:
+        search_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+        resp = _get(search_url)
+        if not resp:
+            continue
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for a in soup.find_all("a", class_="result__a", limit=5):
+            href = a.get("href", "")
+            if href:
+                parsed = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                actual_url = parsed.get("uddg", [href])[0]
+                if actual_url in seen:
+                    continue
+                seen.add(actual_url)
+                if any(kw in actual_url.lower() for kw in [".png", ".svg", ".ico", "logo", "icon", "brand"]):
+                    results.append({
+                        "url": actual_url,
+                        "source": "web_search",
+                        "sizes": "any",
+                        "rel": "search_result",
+                    })
+        if len(results) >= 5:
+            break
+    return results
 
-    resp = _get(search_url)
-    if not resp:
-        return results
 
-    soup = BeautifulSoup(resp.text, "html.parser")
-    for a in soup.find_all("a", class_="result__a", limit=5):
-        href = a.get("href", "")
-        if href:
-            # 提取实际 URL
-            parsed = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
-            actual_url = parsed.get("uddg", [href])[0]
-            if any(ext in actual_url.lower() for ext in [".png", ".svg", ".ico", "logo", "icon", "brand"]):
+# ============================================================
+# 策略 10: GitHub 仓库静态资源搜索
+# ============================================================
+def _strategy_github_repo_logo(vendor_name: str) -> list[dict]:
+    """搜索 GitHub 仓库，用 Git Tree API（认证后 5000 次/小时）扫描全部文件，
+    查找静态目录中的 logo/icon 图片。无 Token 时回退到直接探测常见路径。"""
+    results = []
+    logo_keywords = ["logo", "icon", "brand", "favicon"]
+    image_exts = {".png", ".svg", ".jpg", ".jpeg", ".webp", ".ico"}
+    static_prefixes = [
+        "static/img/", "static/images/", "public/", "assets/",
+        "docs/static/img/", "website/static/img/", "images/", ".github/",
+    ]
+    try:
+        search_url = f"https://api.github.com/search/repositories?q={urllib.parse.quote(vendor_name)}&sort=stars&per_page=3"
+        resp = _get_github(search_url)
+        if not resp:
+            return results
+        data = resp.json()
+        for repo in data.get("items", []):
+            full_name = repo.get("full_name", "")
+            default_branch = repo.get("default_branch", "main")
+            if not full_name:
+                continue
+            # 方法 1：Tree API（需要 Token）
+            tree_url = f"https://api.github.com/repos/{full_name}/git/trees/{default_branch}?recursive=1"
+            tree_resp = _get_github(tree_url)
+            if tree_resp:
+                tree_data = tree_resp.json()
+                for item in tree_data.get("tree", []):
+                    if item.get("type") != "blob":
+                        continue
+                    fpath = item.get("path", "")
+                    fname = fpath.rsplit("/", 1)[-1].lower() if "/" in fpath else fpath.lower()
+                    if not any(fpath.startswith(prefix) for prefix in static_prefixes):
+                        continue
+                    ext = "." + fname.rsplit(".", 1)[-1] if "." in fname else ""
+                    if ext not in image_exts:
+                        continue
+                    if any(kw in fname for kw in logo_keywords):
+                        download_url = f"https://raw.githubusercontent.com/{full_name}/{default_branch}/{fpath}"
+                        results.append({
+                            "url": download_url,
+                            "source": "github_repo_logo",
+                            "sizes": "any",
+                            "rel": f"repo:{full_name}/{fpath}",
+                        })
+            else:
+                # 方法 2：回退到直接探测 raw URL（无需 Core API）
+                raw_base = f"https://raw.githubusercontent.com/{full_name}/{default_branch}"
+                for fpath in [
+                    "website/static/img/logo.png", "website/static/img/logo.svg",
+                    "static/img/logo.png", "static/img/logo.svg",
+                    "public/logo.png", "public/logo.svg",
+                    "assets/logo.png", "assets/logo.svg",
+                    ".github/logo.png", ".github/icon.png",
+                ]:
+                    url = f"{raw_base}/{fpath}"
+                    probe = _get(url)
+                    if probe and len(probe.content) > 100:
+                        results.append({
+                            "url": url,
+                            "source": "github_repo_logo",
+                            "sizes": "any",
+                            "rel": f"repo:{full_name}/{fpath}",
+                        })
+            if results:
+                break
+    except Exception as e:
+        logger.debug(f"GitHub Repo Logo 搜索失败: {e}")
+    return results
+
+
+# ============================================================
+# 策略 11: Logo 聚合 API (Simple Icons + Logo.dev)
+# ============================================================
+def _strategy_logo_aggregators(vendor_name: str, domain: str | None = None) -> list[dict]:
+    """尝试从 logo 聚合服务获取图标"""
+    results = []
+    key = vendor_name.lower().strip().replace(" ", "")
+    slug = vendor_name.lower().strip().replace(" ", "-")
+
+    # Simple Icons — 大量科技品牌的 SVG
+    for name_variant in [key, slug]:
+        si_url = f"https://cdn.simpleicons.org/{name_variant}"
+        resp = _get(si_url)
+        if resp and len(resp.content) > 50 and "svg" in resp.headers.get("Content-Type", ""):
+            results.append({
+                "url": si_url,
+                "source": "simple_icons",
+                "sizes": "any",
+                "rel": "svg_logo",
+            })
+            break
+
+    # Logo.dev — 域名到 logo
+    if domain:
+        logo_dev_url = f"https://img.logo.dev/{domain}?token=pk_anonymous&format=png&size=512"
+        resp = _get(logo_dev_url)
+        if resp and len(resp.content) > 500:
+            content_type = resp.headers.get("Content-Type", "")
+            if "image" in content_type and "html" not in content_type:
                 results.append({
-                    "url": actual_url,
-                    "source": "web_search",
-                    "sizes": "any",
-                    "rel": "search_result",
+                    "url": logo_dev_url,
+                    "source": "logo_dev",
+                    "sizes": "512x512",
+                    "rel": "logo",
                 })
 
     return results
@@ -437,6 +636,8 @@ STRATEGY_LABELS = {
     "github_avatar": "GitHub 组织/用户头像",
     "app_store": "App Store 应用图标",
     "web_search_icon": "全网搜索 Logo",
+    "github_repo_logo": "GitHub 仓库资源",
+    "logo_aggregators": "Logo 聚合 API",
 }
 
 
@@ -467,29 +668,45 @@ def collect_icons(vendor_name: str, progress_callback=None) -> dict:
             progress_callback(step)
 
     logger.info(f"开始收集图标: {vendor_name}")
-    _report("resolve", message=f"正在解析 {vendor_name} 的官网域名...")
 
-    domain = _resolve_domain(vendor_name)
-    if not domain:
-        logger.warning(f"无法解析域名: {vendor_name}")
-        _report("error", message=f"无法解析 {vendor_name} 的域名")
-        return {"vendor": vendor_name, "domain": None, "icons": [], "search_meta": {"error": "无法解析域名"}}
+    # URL 输入检测：如果用户直接粘贴 URL，提取域名并推断品牌名
+    url_domain, url_brand = _parse_url_input(vendor_name)
+    if url_domain:
+        logger.info(f"URL 输入检测: domain={url_domain}, brand={url_brand}")
+        _report("resolve", message=f"检测到 URL 输入，域名: {url_domain}")
+        domain = url_domain
+        vendor_name = url_brand or url_domain.split(".")[0]
+        _report("resolve_done", message=f"已定位域名: {domain}，推断品牌: {vendor_name}")
+    else:
+        _report("resolve", message=f"正在解析 {vendor_name} 的官网域名...")
+        domain = _resolve_domain(vendor_name)
+        if not domain:
+            logger.warning(f"无法解析域名: {vendor_name}，将仅使用品牌名搜索")
+            _report("resolve_done", message=f"无法解析 {vendor_name} 的域名，将仅通过品牌名搜索")
+        else:
+            logger.info(f"解析域名: {vendor_name} -> {domain}")
+            _report("resolve_done", message=f"已定位官网: {domain}")
 
-    logger.info(f"解析域名: {vendor_name} -> {domain}")
-    _report("resolve_done", message=f"已定位官网: {domain}")
-
-    # 顺序执行各策略（改为顺序以便实时反馈每一步）
+    # 顺序执行各策略（顺序以便实时反馈每一步）
     all_candidates = []
-    strategies = [
-        ("official_website_meta", lambda: _strategy_official_meta(domain)),
-        ("official_website_manifest", lambda: _strategy_manifest(domain)),
-        ("favicon_fallback", lambda: _strategy_favicon_fallback(domain)),
-        ("google_favicon_api", lambda: _strategy_google_favicon(domain)),
-        ("clearbit_logo_api", lambda: _strategy_clearbit(domain)),
-        ("duckduckgo_icon_api", lambda: _strategy_duckduckgo(domain)),
+    strategies = []
+    # 域名相关策略（仅当有域名时执行）
+    if domain:
+        strategies += [
+            ("official_website_meta", lambda: _strategy_official_meta(domain)),
+            ("official_website_manifest", lambda: _strategy_manifest(domain)),
+            ("favicon_fallback", lambda: _strategy_favicon_fallback(domain)),
+            ("google_favicon_api", lambda: _strategy_google_favicon(domain)),
+            ("clearbit_logo_api", lambda: _strategy_clearbit(domain)),
+            ("duckduckgo_icon_api", lambda: _strategy_duckduckgo(domain)),
+        ]
+    # 品牌名相关策略（始终执行）
+    strategies += [
         ("github_avatar", lambda: _strategy_github_avatar(vendor_name)),
         ("app_store", lambda: _strategy_app_store(vendor_name)),
         ("web_search_icon", lambda: _strategy_web_search(vendor_name)),
+        ("github_repo_logo", lambda: _strategy_github_repo_logo(vendor_name)),
+        ("logo_aggregators", lambda: _strategy_logo_aggregators(vendor_name, domain)),
     ]
     total = len(strategies)
 

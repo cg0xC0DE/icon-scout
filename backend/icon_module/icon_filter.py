@@ -60,6 +60,14 @@ def heuristic_filter(icons: list[dict]) -> list[dict]:
             score += 18
         elif source == "app_store":
             score += 20
+        elif source == "page_img_logo":
+            score += 14
+        elif source == "github_repo_logo":
+            score += 22
+        elif source == "simple_icons":
+            score += 15
+        elif source == "logo_dev":
+            score += 16
         elif source == "web_search":
             score -= 5
 
@@ -80,15 +88,22 @@ def heuristic_filter(icons: list[dict]) -> list[dict]:
             score -= 20
 
         # === 尺寸加分 ===
+        url_has_logo_kw = any(kw in url_path for kw in ["logo", "brand", "mark"])
         # 正方形或接近正方形加分
         if 0.8 <= aspect <= 1.25:
             score += 10
         # 合理的 icon 尺寸 (16-512)
         if w > 0 and 16 <= w <= 512 and 16 <= h <= 512:
             score += 5
-        # 太大的图片（>1000px）可能是照片/横幅
+        # 大图：如果 URL 含 logo 关键词则加分（高分辨率 logo），否则减分（可能是照片/横幅）
         if w > 1000 or h > 1000:
-            score -= 10
+            if url_has_logo_kw:
+                score += 5  # 高分辨率 logo 加分
+            else:
+                score -= 10
+        # 高分辨率正方形 logo 额外加分（>=256px）
+        if w >= 256 and h >= 256 and 0.8 <= aspect <= 1.25 and url_has_logo_kw:
+            score += 8
         # 非常小的图标（<16px）
         if 0 < w < 16 or 0 < h < 16:
             score -= 10
@@ -141,10 +156,16 @@ def deduplicate_by_hash(icons: list[dict]) -> list[dict]:
         content_hash = _perceptual_hash(img_bytes)
         if content_hash in hash_map:
             existing = hash_map[content_hash]
-            if icon.get("quality_score", 0) > existing.get("quality_score", 0):
+            new_pixels = icon.get("width", 0) * icon.get("height", 0)
+            old_pixels = existing.get("width", 0) * existing.get("height", 0)
+            new_score = icon.get("quality_score", 0)
+            old_score = existing.get("quality_score", 0)
+            # 优先保留更大尺寸的图片（当分数差距不超过 20）或分数明显更高的
+            if new_score > old_score + 20:
                 hash_map[content_hash] = icon
-            elif (icon.get("quality_score", 0) == existing.get("quality_score", 0)
-                  and icon.get("width", 0) > existing.get("width", 0)):
+            elif old_score > new_score + 20:
+                pass  # 保留旧的
+            elif new_pixels > old_pixels:
                 hash_map[content_hash] = icon
         else:
             hash_map[content_hash] = icon
